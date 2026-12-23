@@ -1,0 +1,9 @@
+/Актівності і заданія.txt
+
+# Generated build output and local tooling state
+/dist/
+/app/dist/
+/node_modules/
+/app/node_modules/
+.vite/
+/app/.vite/
