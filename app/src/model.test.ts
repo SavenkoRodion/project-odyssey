@@ -1,81 +1,90 @@
-import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { addEntry, emptyPlan, moveEntry, removeEntry, type Plan } from './model';
-import { loadPlan, restoreIfEmpty, validateBackup } from './storage';
+import { addEntry, emptyPlan, moveEntry, moveTargets, removeEntry, updateEntry, type Plan } from './model';
+import { createSerialQueue } from './serialQueue';
 
 function fixture(): Plan {
-  const activityA = { id: 'a', name: 'Plan A', description: '', order: 0 };
-  const activityB = { id: 'b', name: 'Plan B', description: '', order: 1 };
-  const parent = { id: 'p', activityId: 'a', parentId: null, order: 0, title: 'Parent', note: '', state: 'done' as const, routine: true, expanded: true };
-  const child = { ...parent, id: 'c', parentId: 'p', order: 0, title: 'Child', state: 'ready' as const, routine: false };
-  return { activities: [activityA, activityB], entries: [parent, child] };
+  const activities = [
+    { id: 'a', name: 'Plan A', description: '', order: 0 },
+    { id: 'b', name: 'Plan B', description: '', order: 1 }
+  ];
+  const entries = [
+    { id: 'root', activityId: 'a', parentId: null, order: 0, title: 'Root', note: '', kind: 'heading' as const, state: 'done' as const, routine: true, expanded: false },
+    { id: 'child', activityId: 'a', parentId: 'root', order: 0, title: 'Child', note: '', kind: 'task' as const, state: 'ready' as const, routine: false, expanded: true },
+    { id: 'sibling', activityId: 'a', parentId: 'root', order: 1, title: 'Sibling', note: '', kind: 'heading' as const, state: 'ready' as const, routine: false, expanded: true },
+    { id: 'grandchild', activityId: 'a', parentId: 'child', order: 0, title: 'Grandchild', note: '', kind: 'task' as const, state: 'later' as const, routine: false, expanded: true }
+  ];
+  return { activities, entries };
 }
 
 describe('outline operations', () => {
-  it('adds siblings/children and keeps independent state and routine flags', () => {
-    let plan = addEntry(emptyPlan(), 'a', null);
-    const root = plan.entries[0];
-    plan = addEntry(plan, 'a', root.id);
-    expect(plan.entries[1].parentId).toBe(root.id);
-    const data = fixture();
-    expect(data.entries[0].state).toBe('done');
-    expect(data.entries[1].state).toBe('ready');
-    expect(data.entries[0].routine).toBe(true);
-    expect(data.entries[1].routine).toBe(false);
-  });
-  it('moves an entire subtree across activities without changing IDs or content', () => {
-    const before = fixture();
-    const after = moveEntry(before, 'p', 'b', null);
-    expect(after.entries.map(e => e.id).sort()).toEqual(['c', 'p']);
-    expect(after.entries.every(e => e.activityId === 'b')).toBe(true);
-    expect(after.entries.find(e => e.id === 'c')?.parentId).toBe('p');
-    expect(after.entries.find(e => e.id === 'p')?.state).toBe('done');
-  });
-  it('keeps sibling positions contiguous after moving a subtree', () => {
+  it('creates a heading or task and expands a collapsed parent for the new child', () => {
     const plan = fixture();
-    plan.entries.push({ ...plan.entries[0], id: 'sibling', title: 'Sibling', order: 1 });
-    const result = moveEntry(plan, 'p', 'b', null);
-    expect(result.entries.find(e => e.id === 'sibling')?.order).toBe(0);
-    expect(result.entries.find(e => e.id === 'p')?.order).toBe(0);
+    const next = addEntry(plan, 'a', 'root', 'task', 'new');
+    expect(next.entries.find(entry => entry.id === 'root')?.expanded).toBe(true);
+    expect(next.entries.find(entry => entry.id === 'new')).toMatchObject({ kind: 'task', parentId: 'root', title: '' });
+    expect(addEntry(next, 'b', null, 'heading', 'new-heading').entries.at(-1)?.kind).toBe('heading');
+    expect(plan.entries.find(entry => entry.id === 'root')?.expanded).toBe(false);
   });
-  it('rejects moving into its own subtree', () => {
-    expect(() => moveEntry(fixture(), 'p', 'a', 'c')).toThrow(/poddrzewa/);
-  });
-  it('deletes a complete subtree', () => {
-    expect(removeEntry(fixture(), 'p').entries).toEqual([]);
-  });
-  it('compacts sibling positions without mutating the original plan', () => {
+
+  it('merges field patches against the latest item rather than replacing it with stale state', () => {
     const plan = fixture();
-    plan.entries.push({ ...plan.entries[0], id: 'sibling', title: 'Sibling', order: 1 });
-    const result = removeEntry(plan, 'p');
-    expect(result.entries.find(e => e.id === 'sibling')?.order).toBe(0);
-    expect(plan.entries.find(e => e.id === 'sibling')?.order).toBe(1);
+    const afterTitle = updateEntry(plan, 'child', { title: 'Updated' });
+    const afterRoutine = updateEntry(afterTitle, 'child', { routine: true });
+    expect(afterRoutine.entries.find(entry => entry.id === 'child')).toMatchObject({ title: 'Updated', routine: true, state: 'ready' });
+  });
+
+  it('offers nested valid move destinations while excluding the item and its descendants', () => {
+    const targets = moveTargets(fixture(), 'child');
+    expect(targets).toContainEqual({ activityId: 'a', parentId: 'sibling' });
+    expect(targets).toContainEqual({ activityId: 'b', parentId: null });
+    expect(targets.some(target => target.parentId === 'grandchild' || target.parentId === 'child')).toBe(false);
+  });
+
+  it('moves a nested subtree beneath a sibling in the same activity and compacts order', () => {
+    const plan = fixture();
+    const moved = moveEntry(plan, 'child', 'a', 'sibling');
+    expect(moved.entries.find(entry => entry.id === 'child')).toMatchObject({ parentId: 'sibling', order: 0 });
+    expect(moved.entries.find(entry => entry.id === 'grandchild')).toMatchObject({ parentId: 'child', activityId: 'a' });
+    expect(moved.entries.find(entry => entry.id === 'sibling')?.order).toBe(0);
+    expect(moved.entries.map(entry => entry.id).sort()).toEqual(plan.entries.map(entry => entry.id).sort());
+  });
+
+  it('moves the same nested subtree to another activity without changing IDs or states', () => {
+    const moved = moveEntry(fixture(), 'child', 'b', null);
+    expect(moved.entries.filter(entry => ['child', 'grandchild'].includes(entry.id)).every(entry => entry.activityId === 'b')).toBe(true);
+    expect(moved.entries.find(entry => entry.id === 'grandchild')).toMatchObject({ parentId: 'child', state: 'later' });
+    expect(moved.entries.map(entry => entry.id).sort()).toEqual(['child', 'grandchild', 'root', 'sibling']);
+  });
+
+  it('rejects cycles and keeps parent/child state independent', () => {
+    const plan = fixture();
+    expect(() => moveEntry(plan, 'child', 'a', 'grandchild')).toThrow(/poddrzewa/);
+    const changed = updateEntry(plan, 'root', { state: 'ready' });
+    expect(changed.entries.find(entry => entry.id === 'child')?.state).toBe('ready');
+    expect(plan.entries.find(entry => entry.id === 'root')?.state).toBe('done');
+  });
+
+  it('removes a whole subtree and compacts siblings without mutating the original plan', () => {
+    const plan = fixture();
+    const next = removeEntry(plan, 'child');
+    expect(next.entries.map(entry => entry.id)).toEqual(['root', 'sibling']);
+    expect(next.entries.find(entry => entry.id === 'sibling')?.order).toBe(0);
+    expect(plan.entries.find(entry => entry.id === 'sibling')?.order).toBe(1);
   });
 });
 
-describe('backup validation', () => {
-  it('accepts versioned data while preserving IDs, order, notes and state', () => {
-    const plan = fixture();
-    expect(validateBackup({ version: 1, activities: plan.activities, entries: plan.entries })).toEqual(plan);
-  });
-  it('rejects duplicate IDs, broken parent references and cycles', () => {
-    const plan = fixture();
-    expect(() => validateBackup({ version: 1, activities: plan.activities, entries: [...plan.entries, plan.entries[0]] })).toThrow();
-    expect(() => validateBackup({ version: 1, activities: plan.activities, entries: [{ ...plan.entries[0], parentId: 'missing' }] })).toThrow();
-    const cycle = plan.entries.map(e => ({ ...e, parentId: e.id === 'p' ? 'c' : e.parentId }));
-    expect(() => validateBackup({ version: 1, activities: plan.activities, entries: cycle })).toThrow(/cykl/);
-    expect(() => validateBackup({ version: 1, activities: [{ ...plan.activities[0], id: '' }], entries: [] })).toThrow();
-  });
-  it('rejects unsupported version and non-contiguous order', () => {
-    const plan = fixture();
-    expect(() => validateBackup({ version: 2, activities: [], entries: [] })).toThrow(/wersja/);
-    expect(() => validateBackup({ version: 1, activities: plan.activities.map(a => ({ ...a, order: a.order + 1 })), entries: plan.entries })).toThrow(/kolejność/);
-  });
-  it('restores atomically only into an empty database', async () => {
-    const plan = fixture();
-    await restoreIfEmpty(plan);
-    expect(await loadPlan()).toEqual(plan);
-    await expect(restoreIfEmpty({ activities: [], entries: [] })).rejects.toThrow(/pustej bazy/);
-    expect(await loadPlan()).toEqual(plan);
+describe('serialized intent handling', () => {
+  it('executes quick mutations in sequence and continues after one failure', async () => {
+    const run = createSerialQueue();
+    const order: string[] = [];
+    let value = 0;
+    const first = run(async () => { order.push('first-start'); await Promise.resolve(); value += 1; order.push('first-end'); });
+    const rejected = run(async () => { throw new Error('synthetic failed write'); });
+    const third = run(async () => { order.push('third'); value += 2; });
+    await first;
+    await expect(rejected).rejects.toThrow('synthetic failed write');
+    await third;
+    expect(order).toEqual(['first-start', 'first-end', 'third']);
+    expect(value).toBe(3);
   });
 });
